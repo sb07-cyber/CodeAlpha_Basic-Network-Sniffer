@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""
+sniffer.py – Advanced Scapy sniffer with structured output and extras.
+
+Requires: scapy (pip install scapy)
+Run examples:
+  sudo python3 sniffer.py --filter "tcp or udp" --count 100
+  sudo python3 sniffer.py --json-out out.jsonl --pcap-out cap.pcap --pcap-max-mb 200
+  sudo python3 sniffer.py --scan-threshold 30 --scan-window 15
+"""
+
+import argparse
+import datetime
+import json
+import os
+import sys
+import threading
+import time
+from collections import defaultdict, Counter
+from typing import Optional
+
+from scapy.all import (
+    sniff, AsyncSniffer, PcapWriter,
+    Raw, Ether, ARP, IP, IPv6, TCP, UDP,
+    DNS, DNSQR, DNSRR
+)
+
+# Optional TLS parser (best-effort)
+try:
+    from scapy.layers.tls.all import TLS
+    HAVE_TLS = True
+except Exception:
+    HAVE_TLS = False
+
+############################
+# Utilities
+############################
+
+def safe_iso(ts: float) -> str:
+    try:
+        return datetime.datetime.fromtimestamp(ts).isoformat()
+    except Exception:
+        return str(ts)
+
+def redact_ip(ip: Optional[str]) -> Optional[str]:
+    if not ip:
+        return ip
+    # Redact last segment for IPv4; last hextet-ish for IPv6 (best-effort)
+    if ":" in ip:  # IPv6
+        parts = ip.split(":")
+        if parts:
+            parts[-1] = "xxxx"
+            return ":".join(parts)
+        return ip
+    # IPv4
+    bits = ip.split(".")
+    if len(bits) == 4:
+        bits[-1] = "x"
+        return ".".join(bits)
+    return ip
+
+def payload_preview(raw_bytes: Optional[bytes], max_len=64, redact=False):
+    if not raw_bytes:
+        return None
+    preview = raw_bytes[:max_len]
+    if redact:
+        return {"hex": None, "text": None, "len": len(raw_bytes)}
+    hex_part = preview.hex()
+    try:
+        text_part = preview.decode('utf-8', errors='replace')
+    except Exception:
+        text_part = None
+    return {"hex": hex_part, "text": text_part, "len": len(raw_bytes)}
+
+def extract_http_info(data: bytes):
+    """Very light HTTP request preview (method, host, path)."""
+    try:
+        text = data.decode("iso-8859-1", errors="replace")
+    except Exception:
+        return None
+    lines = text.split("\r\n")
+    if not lines:
+        return None
+    # Request line like: GET /path HTTP/1.1
+    req = lines[0]
+    if not any(req.startswith(m) for m in ("GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ")):
+        return None
+    host = None
+    path = None
+    parts = req.split()
+    if len(parts) >= 2:
+        path = parts[1]
+    for ln in lines[1:10]:  # early headers only
+        if ln.lower().startswith("host:"):
+            host = ln.split(":", 1)[1].strip()
+            break
+    return {"method": req.split()[0], "host": host, "path": path}
+
+def extract_tls_sni(pkt):
+    """Best-effort SNI extraction if TLS layer available."""
+    if not HAVE_TLS:
+        return None
+    try:
+        if pkt.haslayer(TLS):
+            # Scapy's TLS parsing can be heavy. We'll try to find SNI if present.
+            # Not guaranteeing success on all ClientHello variants.
+            for rec in pkt[TLS].records:
+                if getattr(rec, "content_type", None) == 22:  # handshake
+                    hs_list = getattr(rec, "msg", []) or []
+                    for hs in hs_list:
+                        # ClientHello has "ext" list with SNI
+                        exts = getattr(hs, "ext", []) or []
+                        for e in exts:
+                            if getattr(e, "name", "") == "server_name":
+                                sn_list = getattr(e, "servernames", []) or []
+                                for sn in sn_list:
+                                    s = getattr(sn, "servername", None)
+                                    if s:
+                                        return s.decode() if isinstance(s, bytes) else str(s)
+    except Exception:
+        return None
+    return None
+
+############################
+# Packet → dict
+############################
+
+def packet_to_struct(pkt, args):
+    ts = safe_iso(pkt.time)
+    out = {
+        "timestamp": ts,
+        "layers": [l.__name__ for l in pkt.layers()],
+        "src_mac": None,
+        "dst_mac": None,
+        "src_ip": None,
+        "dst_ip": None,
+        "protocol": None,
+        "src_port": None,
+        "dst_port": None,
+        "flags": None,
+        "dns": None,
+        "http": None,
+        "tls_sni": None,
+        "payload": None,
+        "length": len(bytes(pkt)) if pkt else None,
+    }
+
+    if pkt.haslayer(Ether):
+        eth = pkt[Ether]
+        out["src_mac"] = eth.src
+        out["dst_mac"] = eth.dst
+
+    # ARP
+    if pkt.haslayer(ARP):
+        arp = pkt[ARP]
+        out["protocol"] = "ARP"
+        out["src_ip"] = arp.psrc
+        out["dst_ip"] = arp.pdst
+        return out
+
+    # IPv4 / IPv6
+    if pkt.haslayer(IP):
+        ip = pkt[IP]
+        out["src_ip"] = ip.src
+        out["dst_ip"] = ip.dst
+        out["protocol"] = ip.proto
+    elif pkt.haslayer(IPv6):
+        ip6 = pkt[IPv6]
+        out["src_ip"] = ip6.src
+        out["dst_ip"] = ip6.dst
+        out["protocol"] = "IPv6"
+
+    # L4
+    if pkt.haslayer(TCP):
+        tcp = pkt[TCP]
+        out["protocol"] = "TCP"
+        out["src_port"] = int(tcp.sport)
+        out["dst_port"] = int(tcp.dport)
+        out["flags"] = str(tcp.flags)
+
+    elif pkt.haslayer(UDP):
+        udp = pkt[UDP]
+        out["protocol"] = "UDP"
+        out["src_port"] = int(udp.sport)
+        out["dst_port"] = int(udp.dport)
+
+    # DNS
+    if pkt.haslayer(DNS):
+        dns = pkt[DNS]
+        info = {"qr": dns.qr}  # 0=query,1=answer
+        if dns.qd:
+            try:
+                info["qname"] = dns.qd.qname.decode().rstrip(".")
+            except Exception:
+                info["qname"] = str(dns.qd.qname)
+        if dns.an and dns.ancount > 0:
+            answers = []
+            for i in range(dns.ancount):
+                rr = dns.an[i]
+                name = None
+                rdata = None
+                try:
+                    name = rr.rrname.decode().rstrip(".")
+                except Exception:
+                    name = str(rr.rrname)
+                try:
+                    rdata = rr.rdata if isinstance(rr.rdata, str) else str(rr.rdata)
+                except Exception:
+                    rdata = None
+                answers.append({"name": name, "rdata": rdata, "type": rr.type})
+            info["answers"] = answers
+        out["dns"] = info
+
+    # HTTP (very simple) and TLS SNI (best-effort)
+    if pkt.haslayer(Raw):
+        raw = bytes(pkt[Raw].load)
+        out["payload"] = payload_preview(raw, max_len=args.max_payload, redact=args.redact)
+        if out.get("protocol") == "TCP" and (out.get("dst_port") == 80 or out.get("src_port") == 80):
+            h = extract_http_info(raw)
+            if h:
+                out["http"] = h
+        if out.get("protocol") == "TCP" and (out.get("dst_port") in (443, 8443) or out.get("src_port") in (443, 8443)):
+            sni = extract_tls_sni(pkt)
+            if sni:
+                out["tls_sni"] = sni
+
+    # Redact IPs if requested
+    if args.redact:
+        out["src_ip"] = redact_ip(out["src_ip"])
+        out["dst_ip"] = redact_ip(out["dst_ip"])
+
+    return out
+
+############################
+# Stats & Alerts
+############################
+
+class Stats:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.start = time.time()
+        self.total_packets = 0
+        self.total_bytes = 0
+        self.proto_counts = Counter()
+        self.ip_bytes = defaultdict(int)
+        self.last_tick = self.start
+        self.tick_packets = 0
+        self.tick_bytes = 0
+        # Port scan detection
+        self.ps_map = {}  # src_ip -> {"first": ts, "ports": set()}
+
+    def update(self, pkt_dict):
+        with self.lock:
+            self.total_packets += 1
+            self.tick_packets += 1
+            length = pkt_dict.get("length") or 0
+            self.total_bytes += length
+            self.tick_bytes += length
+            proto = pkt_dict.get("protocol") or "OTHER"
+            self.proto_counts[proto] += 1
+            # per-host bytes
+            for key in ("src_ip", "dst_ip"):
+                ip = pkt_dict.get(key)
+                if ip:
+                    self.ip_bytes[ip] += length
+
+    def maybe_portscan(self, pkt_dict, threshold, window):
+        """Return alert str if threshold exceeded within window; else None."""
+        src = pkt_dict.get("src_ip")
+        dst_port = pkt_dict.get("dst_port")
+        proto = pkt_dict.get("protocol")
+        now = time.time()
+        if proto != "TCP" or not src or not isinstance(dst_port, int):
+            return None
+        with self.lock:
+            rec = self.ps_map.get(src)
+            if not rec or now - rec["first"] > window:
+                rec = {"first": now, "ports": set()}
+                self.ps_map[src] = rec
+            rec["ports"].add(dst_port)
+            if len(rec["ports"]) >= threshold:
+                # reset to avoid spamming
+                self.ps_map[src] = {"first": now, "ports": set()}
+                return f"⚠️ Possible port scan: {src} hit {threshold}+ unique ports in {window}s"
+        return None
+
+    def snapshot_and_reset_tick(self):
+        with self.lock:
+            now = time.time()
+            elapsed = max(1e-6, now - self.last_tick)
+            pps = self.tick_packets / elapsed
+            bps = self.tick_bytes / elapsed
+            self.last_tick = now
+            self.tick_packets = 0
+            self.tick_bytes = 0
+            # top talkers
+            top = sorted(self.ip_bytes.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            return {
+                "pps": pps, "bps": bps,
+                "total_packets": self.total_packets,
+                "total_bytes": self.total_bytes,
+                "proto_counts": dict(self.proto_counts),
+                "top_talkers": [{"ip": ip, "bytes": n} for ip, n in top],
+            }
+
+def stats_printer(stats: Stats, interval: int, stop_evt: threading.Event):
+    while not stop_evt.wait(interval):
+        snap = stats.snapshot_and_reset_tick()
+        print(json.dumps({"_stats": snap}, ensure_ascii=False))
+
+############################
+# Main capture
+############################
+
+def main():
+    parser = argparse.ArgumentParser(description="Advanced Scapy sniffer with structured JSON output, PCAP, stats, and alerts.")
+    parser.add_argument('-i', '--iface', help='Interface to sniff', default=None)
+    parser.add_argument('-c', '--count', type=int, help='Packets to capture (0=unlimited)', default=0)
+    parser.add_argument('--filter', help='BPF filter (e.g., "tcp or udp or icmp")', default=None)
+    parser.add_argument('--json-out', help='Write JSONL to this file', default=None)
+    parser.add_argument('--pcap-out', help='Write packets to this PCAP file', default=None)
+    parser.add_argument('--pcap-max-mb', type=int, help='Rotate PCAP when file exceeds MB (0=off)', default=0)
+    parser.add_argument('--stats-interval', type=int, help='Seconds between live stats prints (0=off)', default=5)
+    parser.add_argument('--max-payload', type=int, help='Max payload preview bytes', default=96)
+    parser.add_argument('--redact', action='store_true', help='Redact IPs and payloads in output')
+    parser.add_argument('--promisc', action='store_true', help='Enable promiscuous mode if supported')
+    parser.add_argument('--scan-threshold', type=int, help='Unique dst ports to flag scan', default=25)
+    parser.add_argument('--scan-window', type=int, help='Seconds window for scan detection', default=10)
+    args = parser.parse_args()
+
+    print("Starting capture (Ctrl-C to stop). Output = one JSON object per packet or stats block.")
+
+    # JSON file handle
+    json_fh = open(args.json_out, "a", buffering=1, encoding="utf-8") if args.json_out else None
+
+    # PCAP writer with rotation
+    pcap_writer = None
+    pcap_path = args.pcap_out
+    pcap_max = args.pcap_max_mb * 1024 * 1024
+
+    def open_pcap_writer():
+        nonlocal pcap_writer
+        if pcap_path:
+            pcap_writer = PcapWriter(pcap_path, append=os.path.exists(pcap_path), sync=True)
+
+    def rotate_pcap_if_needed(pkt_bytes_len: int):
+        nonlocal pcap_writer, pcap_path
+        if not pcap_path or not pcap_max:
+            return
+        try:
+            sz = os.path.getsize(pcap_path)
+        except FileNotFoundError:
+            sz = 0
+        if sz + pkt_bytes_len >= pcap_max:
+            # rotate: foo.pcap -> foo-YYYYmmdd-HHMMSS.pcap and recreate foo.pcap
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            rotated = f"{os.path.splitext(pcap_path)[0]}-{ts}.pcap"
+            try:
+                if pcap_writer:
+                    pcap_writer.close()
+                os.replace(pcap_path, rotated)
+            except Exception:
+                pass
+            open_pcap_writer()
+
+    if pcap_path:
+        open_pcap_writer()
+
+    stats = Stats()
+    stop_evt = threading.Event()
+
+    # stats thread
+    t = None
+    if args.stats_interval > 0:
+        t = threading.Thread(target=stats_printer, args=(stats, args.stats_interval, stop_evt), daemon=True)
+        t.start()
+
+    def handle_packet(pkt):
+        try:
+            pkt_dict = packet_to_struct(pkt, args)
+            stats.update(pkt_dict)
+
+            # Alerts
+            alert = stats.maybe_portscan(pkt_dict, args.scan_threshold, args.scan_window)
+            if alert:
+                print(json.dumps({"_alert": alert, "timestamp": safe_iso(time.time())}, ensure_ascii=False))
+
+            # Print packet JSON
+            print(json.dumps(pkt_dict, ensure_ascii=False))
+
+            # JSONL file
+            if json_fh:
+                json_fh.write(json.dumps(pkt_dict, ensure_ascii=False) + "\n")
+
+            # PCAP write + rotation
+            if pcap_writer:
+                raw = bytes(pkt)
+                rotate_pcap_if_needed(len(raw))
+                pcap_writer.write(pkt)
+        except Exception as e:
+            print(json.dumps({"_error": str(e)}, ensure_ascii=False), file=sys.stderr)
+
+    try:
+        sniffer = AsyncSniffer(
+            iface=args.iface,
+            prn=handle_packet,
+            count=args.count if args.count > 0 else 0,
+            store=False,
+            filter=args.filter,
+            promisc=args.promisc
+        )
+        sniffer.start()
+        sniffer.join()  # waits until count reached or Ctrl-C
+    except PermissionError:
+        print("Permission error: run with root/administrator privileges.")
+    except KeyboardInterrupt:
+        print("\nCapture stopped by user.")
+    finally:
+        stop_evt.set()
+        if json_fh:
+            try: json_fh.close()
+            except Exception: pass
+        if pcap_writer:
+            try: pcap_writer.close()
+            except Exception: pass
+
+if __name__ == "__main__":
+    main()
